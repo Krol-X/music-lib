@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Controls
 import Quickshell
 import Quickshell.Io
 import Quickshell.Services.Mpris
@@ -1537,10 +1538,13 @@ BarWidget {
         contentHeight: trackColumn.implicitHeight
         clip: true
         boundsBehavior: Flickable.StopAtBounds
+        ScrollBar.vertical: ScrollBar {
+          policy: trackFlick.contentHeight > trackFlick.height ? ScrollBar.AsNeeded : ScrollBar.AlwaysOff
+        }
 
         Column {
           id: trackColumn
-          width: parent.width
+          width: parent.width - Style.space(10)
           spacing: Style.space(1)
 
           Repeater {
