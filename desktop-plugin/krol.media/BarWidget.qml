@@ -21,6 +21,9 @@ BarWidget {
   readonly property string artist: activePlayer ? (activePlayer.trackArtist || "") : ""
 
   property bool popupOpen: false
+  // filter/реквизиты редактирования в фокусе — клавиатура принадлежит полям.
+  readonly property bool mediaEditing: filterField.activeFocus || editTitle.activeFocus
+    || editArtist.activeFocus || editAlbum.activeFocus || editGenre.activeFocus
   // Пустая библиотека у НАШЕГО плеера: транспорт и заголовок трека глушим —
   // мост честно рапортует последний удалённый трек, верить ему уже нельзя.
   readonly property bool emptyLib: isOurPlayer && library.length === 0
@@ -907,14 +910,27 @@ BarWidget {
     onExited: if (root.bar) root.bar.hideTooltip(root)
   }
 
-  PopupCard {
+  // KeyboardPanel вместо PopupCard: xdg-popup получает клавиатуру только
+  // после клика через родительскую поверхность, из-за чего поля лечились
+  // хаками (TapHandler + forceActiveFocus). KeyboardPanel праймует
+  // клавиатуру через layer-shell (Exclusive → OnDemand).
+  KeyboardPanel {
     id: popup
     anchorItem: root
     bar: root.bar
     owner: root
     open: root.popupOpen
+    focusTarget: editPanel
     contentWidth: popup.fittedContentWidth(Style.space(320))
     contentHeight: popup.fittedContentHeight(column.implicitHeight)
+
+    // Пока фокус не в поле редактирования — Esc закрывает попап.
+    PanelKeyCatcher {
+      id: editPanel
+      anchors.fill: parent
+      implicitHeight: column.implicitHeight
+      blocked: root.mediaEditing
+      onCloseRequested: root.close()
 
     Column {
       id: column
@@ -1472,14 +1488,8 @@ BarWidget {
           placeholderText: "search…"
           foreground: root.bar.foreground
           font.family: root.bar.fontFamily
-          onActiveFocusChanged: console.warn("media: filter activeFocus =", activeFocus)
-          onCursorVisibleChanged: console.warn("media: filter caret =", cursorVisible)
-          // Клик внутри PopupWindow иногда проходит мимо штатного захвата
-          // фокуса мышью — дублируем явным forceActiveFocus.
-          TapHandler {
-            gesturePolicy: TapHandler.ReleaseWithinBounds
-            onTapped: filterField.forceActiveFocus()
-          }
+          // Esc: сначала просто снимаем фокус с поиска, попап не закрываем.
+          Keys.onEscapePressed: filterField.focus = false
         }
 
         Button {
@@ -1747,6 +1757,7 @@ BarWidget {
             foreground: root.bar.foreground
             font.family: root.bar.fontFamily
             text: root.editingTrack ? (root.editingTrack.title || "") : ""
+            Keys.onEscapePressed: root.editingTrack = null
           }
         }
 
@@ -1768,6 +1779,7 @@ BarWidget {
             foreground: root.bar.foreground
             font.family: root.bar.fontFamily
             text: root.editingTrack ? (root.editingTrack.artist || "") : ""
+            Keys.onEscapePressed: root.editingTrack = null
           }
         }
 
@@ -1789,6 +1801,7 @@ BarWidget {
             foreground: root.bar.foreground
             font.family: root.bar.fontFamily
             text: root.editingTrack ? (root.editingTrack.album || "") : ""
+            Keys.onEscapePressed: root.editingTrack = null
           }
         }
 
@@ -1810,6 +1823,7 @@ BarWidget {
             foreground: root.bar.foreground
             font.family: root.bar.fontFamily
             text: root.editingTrack ? (root.editingTrack.genre || "") : ""
+            Keys.onEscapePressed: root.editingTrack = null
           }
         }
 
@@ -1937,5 +1951,6 @@ BarWidget {
         }
       }
     }
+    } // PanelKeyCatcher
   }
 }
