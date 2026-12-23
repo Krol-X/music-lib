@@ -120,6 +120,20 @@ systemctl --user enable --now music-lib.service music-lib-player.service
 нарисованному. Режим `Recent` показывает только то, что реально слушалось, и
 поднимает трек сразу, как накопил 30 секунд.
 
+### Слушать с телефона
+
+Сервер отдаёт библиотеку плейлистом M3U, его открывают VLC, mpv и многие
+мобильные плееры. Фильтр задаётся прямо в ссылке:
+
+```
+/playlist.m3u?artist=СТИНТ
+/playlist.m3u?sort=played&limit=100
+```
+
+Наружу лучше открывать не основной порт, а отдельный, только для чтения: с него
+нельзя ни загрузить, ни удалить. Как включить —
+[docs/deployment.md](docs/deployment.md#доступ-с-телефона).
+
 ### Переменные окружения
 
 Все необязательные:
@@ -128,6 +142,8 @@ systemctl --user enable --now music-lib.service music-lib-player.service
 | --- | --- | --- |
 | `MUSICLIB_HOST` | `127.0.0.1` | интерфейс: наружу лучше не светить |
 | `MUSICLIB_PORT` | `3000` | порт |
+| `MUSICLIB_READONLY_PORT` | выключен | второй порт, только для чтения: слушать с телефона |
+| `MUSICLIB_READONLY_HOST` | `127.0.0.1` | интерфейс этого порта, например адрес VPN |
 | `MUSICLIB_DB` | `./storage/music.sqlite` | путь к базе |
 | `MUSICLIB_STORAGE` | `./storage` | каталог opus и обложек |
 | `MUSICLIB_SERVER` | `http://127.0.0.1:3000` | адрес сервера для моста |

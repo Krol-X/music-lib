@@ -38,7 +38,15 @@ import {
 import { readTags, toColumns, type TrackTags } from "./audio/tags";
 import { extractCover, coverMime } from "./audio/cover";
 import { resolveTags, type MetaSource } from "./audio/filename-tags";
-import { listTracks, markTrackPlayed, patchToColumns, trackToJson, type PatchBody } from "./tracks";
+import { buildM3u, requestOrigin } from "./m3u";
+import {
+  listTracks,
+  markTrackPlayed,
+  patchToColumns,
+  selectForPlaylist,
+  trackToJson,
+  type PatchBody,
+} from "./tracks";
 import { broadcastPlayed, broadcastConvert } from "./push";
 
 /**
@@ -560,23 +568,34 @@ const patchSchema = t.Object({
 });
 
 /**
- * Сборка приложения отдельно от прослушивания порта.
- *
- * db приходит параметром, а не импортом-синглтоном: так тесты могут
- * подставить временную базу и гонять хендлеры через app.handle(),
- * не трогая и даже не создавая storage/боевую БД.
+ * Elysia приходит сюда с thrown-ошибками и уже выставила статус: 404 для
+ * NotFound, 400 для ParseError, 422 для ValidationError, 500 для остального.
+ * Статус не переопределяем, иначе потеряем различие клиентских и серверных
+ * ошибок. Клиент ждёт {"error": "..."} от любого провала, а не HTML страницу
+ * или пустой ответ.
  */
-export function buildApp(db: Knex) {
+function errorBody({ error }: { error: unknown }) {
+  return { error: error instanceof Error ? error.message : String(error) };
+}
+
+async function servePlaylist(
+  db: Knex,
+  query: Record<string, string | undefined>,
+  request: Request,
+  withBody: boolean,
+): Promise<Response> {
+  const body = buildM3u(await selectForPlaylist(db, query), requestOrigin(request));
+  return new Response(withBody ? body : null, {
+    headers: { "Content-Type": "audio/x-mpegurl; charset=utf-8", "Cache-Control": "no-cache" },
+  });
+}
+
+/**
+ * Всё, что нужно для воспроизведения. Ни один маршрут здесь не меняет ни базу,
+ * ни файлы треков: этот набор целиком доступен и на порту только для чтения.
+ */
+function readRoutes(db: Knex) {
   return new Elysia()
-    .error("global", ({ error }) => {
-      // Elysia приходит сюда с thrown-ошибками и уже выставила статус:
-      // 404 для NotFound, 400 для ParseError, 422 для ValidationError,
-      // 500 для остального. Статус не переопределяем, иначе потеряем
-      // различие клиентских и серверных ошибок.
-      // Клиент ждёт {"error": "..."} от любого провала, а не HTML страницу
-      // или пустой ответ.
-      return { error: error instanceof Error ? error.message : String(error) };
-    })
     .get("/", () => status("OK"))
     .get(
       "/tracks",
@@ -597,6 +616,30 @@ export function buildApp(db: Knex) {
       if (!row) return errorResponse(404, "трек не найден");
       return trackToJson(row);
     })
+    .get("/playlist.m3u", ({ query, request }) => servePlaylist(db, query, request, true))
+    .head("/playlist.m3u", ({ query, request }) => servePlaylist(db, query, request, false))
+    .get("/audio/:id", ({ params, request }) => serveAudio(db, params.id, request, true))
+    .head("/audio/:id", ({ params, request }) => serveAudio(db, params.id, request, false))
+    .get("/cover/:id", ({ params, request }) => serveCover(db, params.id, request, true))
+    .head("/cover/:id", ({ params, request }) => serveCover(db, params.id, request, false));
+}
+
+/** Приложение для порта только для чтения (MUSICLIB_READONLY_PORT). */
+export function buildReadOnlyApp(db: Knex) {
+  return new Elysia().error("global", errorBody).use(readRoutes(db));
+}
+
+/**
+ * Сборка приложения отдельно от прослушивания порта.
+ *
+ * db приходит параметром, а не импортом-синглтоном: так тесты могут
+ * подставить временную базу и гонять хендлеры через app.handle(),
+ * не трогая и даже не создавая storage/боевую БД.
+ */
+export function buildApp(db: Knex) {
+  return new Elysia()
+    .error("global", errorBody)
+    .use(readRoutes(db))
     .post(
       "/tracks/:id/play",
       // Тело целиком необязательное: curl без -d тоже имеет право на штамп.
@@ -663,10 +706,6 @@ export function buildApp(db: Knex) {
 
       return { success: true, id: params.id };
     })
-    .get("/audio/:id", ({ params, request }) => serveAudio(db, params.id, request, true))
-    .head("/audio/:id", ({ params, request }) => serveAudio(db, params.id, request, false))
-    .get("/cover/:id", ({ params, request }) => serveCover(db, params.id, request, true))
-    .head("/cover/:id", ({ params, request }) => serveCover(db, params.id, request, false))
     .post(
       "/audio/upload",
       {
