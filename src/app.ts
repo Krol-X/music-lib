@@ -46,6 +46,7 @@ import {
   selectForPlaylist,
   trackToJson,
   type PatchBody,
+  type TrackRow,
 } from "./tracks";
 import { broadcastPlayed, broadcastConvert } from "./push";
 
@@ -60,6 +61,17 @@ const audioDir = () => `${storageDir()}/audio`;
 const coverDir = () => `${storageDir()}/cover`;
 /** Промежуточное: сюда ffmpeg пишет .part, отсюда rename в audio/. */
 const tmpDir = () => `${storageDir()}/tmp`;
+
+/**
+ * Файл на диске по значению из БД. Там лежит только имя: каталог подставляется
+ * при чтении, чтобы библиотеку можно было перенести в другое место. Значение
+ * с разделителем — полный путь, вписанный мимо сервера, он берётся как есть.
+ */
+const storedPath = (dir: string, stored: string) =>
+  /[\\/]/.test(stored) ? stored : `${dir}/${stored}`;
+const storedAudio = (row: TrackRow) => storedPath(audioDir(), row.opus_path as string);
+const storedCover = (row: TrackRow) =>
+  row.cover_path ? storedPath(coverDir(), row.cover_path as string) : null;
 
 export async function ensureDirs() {
   for (const dir of [audioDir(), coverDir(), tmpDir()]) {
@@ -220,7 +232,8 @@ async function serveAudio(db: Knex, id: string, request: Request, withBody: bool
   const track = await db("tracks").where("id", id).first();
   if (!track) return errorResponse(404, "трек не найден");
 
-  const file = Bun.file(track.opus_path as string);
+  const path = storedAudio(track);
+  const file = Bun.file(path);
   if (!(await file.exists())) return errorResponse(404, "файл аудио отсутствует на диске");
 
   const size = file.size;
@@ -234,7 +247,7 @@ async function serveAudio(db: Knex, id: string, request: Request, withBody: bool
   }
 
   const headers: Record<string, string> = {
-    "Content-Type": audioMime(track.opus_path as string),
+    "Content-Type": audioMime(path),
     "Accept-Ranges": "bytes",
     // Не immutable: при смене политики битрейтов тот же id получит другое
     // содержимое, и кэш с иммунитетом отдал бы игроку старый файл.
@@ -270,7 +283,7 @@ async function serveCover(
   const track = await db("tracks").where("id", id).first();
   if (!track) return errorResponse(404, "трек не найден");
 
-  const coverPath = track.cover_path as string | null;
+  const coverPath = storedCover(track);
   if (!coverPath) return errorResponse(404, "у трека нет обложки");
 
   const file = Bun.file(coverPath);
@@ -469,17 +482,17 @@ async function runUploadPipeline(db: Knex, file: File): Promise<UploadResult> {
     // Всё проверено — только теперь трогаем постоянное хранилище. Файл всегда
     // один: либо Opus, либо сам исходник. Параметры источника
     // (битрейт/обрез/длительность) analyzeQuality уже насчитал.
-    const audioPath = `${audioDir()}/${id}.${keep ? keep.ext : "opus"}`;
-    await rename(keep ? uploadPath : partPath, audioPath);
+    const audioName = `${id}.${keep ? keep.ext : "opus"}`;
+    await rename(keep ? uploadPath : partPath, `${audioDir()}/${audioName}`);
     // Оставшиеся черновики убирает finally, как и при любом отказе.
 
     // Обложка не обязательна: её битость или отсутствие — не повод отказывать
     // треку, звук уже проверен и лежит на месте.
-    let coverPath: string | null = null;
+    let coverName: string | null = null;
     if (cover) {
       await mkdir(coverDir(), { recursive: true });
-      coverPath = `${coverDir()}/${id}.${cover.ext}`;
-      await Bun.write(coverPath, cover.data);
+      coverName = `${id}.${cover.ext}`;
+      await Bun.write(`${coverDir()}/${coverName}`, cover.data);
     }
 
     // Повторная загрузка того же файла не должна падать: onConflict игнорирует
@@ -491,8 +504,9 @@ async function runUploadPipeline(db: Knex, file: File): Promise<UploadResult> {
         ext,
         size_bytes: sizeBytes,
         // Имя колонки историческое: здесь может лежать и сохранённый исходник.
-        opus_path: audioPath,
-        cover_path: coverPath,
+        // Пишется только имя файла, без каталога: см. storedPath.
+        opus_path: audioName,
+        cover_path: coverName,
         bitrate_kbps: quality.bitrateKbps,
         vbr: quality.vbr,
         vbr_method: quality.vbrMethod,
@@ -517,7 +531,7 @@ async function runUploadPipeline(db: Knex, file: File): Promise<UploadResult> {
       existed: insertedId === undefined,
       filename: file.name,
       audioUrl: `/audio/${id}`,
-      coverUrl: coverPath ? `/cover/${id}` : null,
+      coverUrl: coverName ? `/cover/${id}` : null,
       quality: {
         sourceBitrateKbps: quality.bitrateKbps,
         vbr: quality.vbr,
@@ -689,9 +703,7 @@ export function buildApp(db: Knex) {
       // указывающий в никуда.
       await db("tracks").where("id", params.id).del();
 
-      const paths = [row.opus_path, row.cover_path].filter(
-        (p): p is string => typeof p === "string",
-      );
+      const paths = [storedAudio(row), storedCover(row)].filter((p) => p !== null);
       await Promise.all(paths.map((p) => rm(p, { force: true })));
 
       // Чистим кэш превью обложки под этот id, если был
