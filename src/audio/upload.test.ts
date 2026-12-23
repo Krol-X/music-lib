@@ -102,7 +102,7 @@ describe("POST /audio/upload", () => {
     expect(row.album).toBe("Test Album");
 
     // Проверяем, что итоговый файл существует на диске
-    const audioFile = Bun.file(row.opus_path as string);
+    const audioFile = Bun.file(join(dir, "audio", row.opus_path as string));
     expect(await audioFile.exists()).toBe(true);
   });
 
@@ -222,7 +222,7 @@ describe("загрузка без лишнего перекодирования"
       expect(body.quality.cutoffHz).not.toBeNull();
 
       const row = await db("tracks").where("id", body.id).first();
-      expect(row.opus_path).toEndWith(`/${body.id}.${ext}`);
+      expect(row.opus_path).toBe(`${body.id}.${ext}`);
       expect(row.opus_bitrate).toBeNull();
       expect(row.duration_sec).toBe(8);
 
@@ -245,8 +245,8 @@ describe("загрузка без лишнего перекодирования"
       expect(body.quality.opusBitrate).toBe("128k");
 
       const row = await db("tracks").where("id", body.id).first();
-      expect(row.opus_path).toEndWith(".opus");
-      expect(Bun.file(row.opus_path).size).toBeLessThan(bytes.byteLength);
+      expect(row.opus_path).toBe(`${body.id}.opus`);
+      expect(Bun.file(join(dir, "audio", row.opus_path)).size).toBeLessThan(bytes.byteLength);
     });
   }
 
