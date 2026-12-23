@@ -127,28 +127,36 @@ function parseOffset(value: string | null | undefined): number {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
 }
 
-/** Клонирует условия выборки, чтобы сосчитать total без limit/offset. */
-function applyFilters(
-  query: Knex.QueryBuilder<TrackRow, unknown>,
-  filters: {
-    q?: string | null;
-    artist?: string | null;
-    album?: string | null;
-    genre?: string | null;
-  },
-): void {
-  if (filters.artist) query.whereRaw(`lower(artist) = lower(?)`, [filters.artist]);
-  if (filters.album) query.whereRaw(`lower(album) = lower(?)`, [filters.album]);
-  if (filters.genre) query.whereRaw(`lower(genre) = lower(?)`, [filters.genre]);
+/** Фильтры и порядок: общие для JSON-списка и плейлиста M3U. */
+export interface TrackQuery {
+  q?: string | null;
+  artist?: string | null;
+  album?: string | null;
+  genre?: string | null;
+  sort?: string | null;
+  order?: string | null;
+}
 
-  if (filters.q) {
-    const like = `%${filters.q.replace(/\\|[%_]/g, (s) => `\\${s}`)}%`;
-    query.where((builder) => {
-      for (const column of SEARCH_COLUMNS) {
-        builder.orWhereRaw(`lower(${column}) like lower(?) escape '\\'`, [like]);
-      }
-    });
-  }
+/**
+ * Id треков, подходящих под текстовые фильтры. null — фильтров нет.
+ *
+ * Сравнение идёт в JS, а не в SQL: lower() и LIKE в SQLite меняют регистр только
+ * у латиницы, и «стинт» не находил «СТИНТ». Своих функций bun:sqlite завести не
+ * даёт, а LIKE по подстроке всё равно читал бы таблицу целиком.
+ */
+async function matchingIds(db: Knex, filters: TrackQuery): Promise<string[] | null> {
+  const q = filters.q?.toLowerCase();
+  const exact = (["artist", "album", "genre"] as const)
+    .filter((column) => filters[column])
+    .map((column) => ({ column, value: filters[column]!.toLowerCase() }));
+  if (!q && exact.length === 0) return null;
+
+  const rows = await db<TrackRow>("tracks").select("id", ...SEARCH_COLUMNS);
+  const text = (row: TrackRow, column: string) => String(row[column] ?? "").toLowerCase();
+  return rows
+    .filter((row) => exact.every(({ column, value }) => text(row, column) === value))
+    .filter((row) => !q || SEARCH_COLUMNS.some((column) => text(row, column).includes(q)))
+    .map((row) => String(row.id));
 }
 
 /**
@@ -166,26 +174,49 @@ function applyFilters(
  */
 export async function listTracks(
   db: Knex,
-  params: {
-    q?: string | null;
-    artist?: string | null;
-    album?: string | null;
-    genre?: string | null;
-    sort?: string | null;
-    order?: string | null;
-    limit?: string | null;
-    offset?: string | null;
-  },
+  params: TrackQuery & { limit?: string | null; offset?: string | null },
 ): Promise<{ items: Record<string, unknown>[]; total: number; limit: number; offset: number }> {
   const limit = parseLimit(params.limit);
   const offset = parseOffset(params.offset);
+  const { base, orderBy } = await buildQuery(db, params);
+
+  const [countRow] = await base().count({ total: "*" });
+  const total = Number((countRow as { total: number | string }).total);
+
+  const rows = await base().orderByRaw(orderBy).select().limit(limit).offset(offset);
+
+  return { items: rows.map(trackToJson), total, limit, offset };
+}
+
+/**
+ * Строки для плейлиста: те же фильтры и порядок, но без потолка. Плейлисту
+ * нечем листать страницы, обрезанный список просто потерял бы треки.
+ *
+ * Без sort идёт порядок альбомов: в плеере это естественнее, чем «новые сверху».
+ */
+export async function selectForPlaylist(
+  db: Knex,
+  params: TrackQuery & { limit?: string | null },
+): Promise<TrackRow[]> {
+  const order = params.sort ? params : { ...params, sort: "album", order: params.order ?? "asc" };
+  const { base, orderBy } = await buildQuery(db, order);
+  const query = base().orderByRaw(orderBy).select();
+  const limit = Number.parseInt(params.limit ?? "", 10);
+  return limit > 0 ? query.limit(limit) : query;
+}
+
+/** Выборка по фильтрам и готовое выражение ORDER BY. */
+async function buildQuery(db: Knex, params: TrackQuery) {
   const sortKey = params.sort && SORTABLE[params.sort] !== undefined ? params.sort : "created";
   const sort = SORTABLE[sortKey];
   const order = params.order === "asc" ? "asc" : "desc";
 
+  const ids = await matchingIds(db, params);
+  // Список id уходит одним параметром: у IN (?, ?, ...) есть потолок на число
+  // параметров.
   const base = () => {
     const query = db<TrackRow>("tracks");
-    applyFilters(query, params);
+    if (ids) query.whereRaw("id in (select value from json_each(?))", [JSON.stringify(ids)]);
     return query;
   };
 
@@ -203,12 +234,7 @@ export async function listTracks(
         ? `(${sort.column} IS NULL), ${sort.column} ${direction}`
         : `${sort.column} ${direction}`;
 
-  const [countRow] = await base().count({ total: "*" });
-  const total = Number((countRow as { total: number | string }).total);
-
-  const rows = await base().orderByRaw(orderBy).select().limit(limit).offset(offset);
-
-  return { items: rows.map(trackToJson), total, limit, offset };
+  return { base, orderBy };
 }
 
 export interface PatchBody {
