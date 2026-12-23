@@ -1,5 +1,6 @@
-import { parseFile } from "music-metadata";
+import { pickKeep, type KeepDecision } from "./keep";
 import { readMpegHeader, type MpegHeader } from "./mpeg-header";
+import { probeSource } from "./probe";
 
 /**
  * Определяет, что можно сохранить при переводе в Opus, и выбирает под это
@@ -32,6 +33,8 @@ export interface QualityReport {
   opusBitrate: string;
   /** Почему выбран этот битрейт — показываем пользователю при загрузке. */
   reason: string;
+  /** Сохранить исходник без перекодирования. null — конвертировать в Opus. */
+  keep: KeepDecision | null;
 }
 
 /** Ниже этого не опускаемся: на слух 128k Opus неотличим, экономия не нужна. */
@@ -278,16 +281,9 @@ export function pickOpusBitrate(cutoffHz: number | null): { bitrate: string; rea
  * загрузку: качество — полезная, но необязательная информация.
  */
 export async function analyzeQuality(path: string): Promise<QualityReport> {
-  let durationSec: number | null = null;
-  let sampleRate = 0;
-  try {
-    const meta = await parseFile(path);
-    const { duration, sampleRate: rate } = meta.format;
-    if (typeof duration === "number" && Number.isFinite(duration)) durationSec = duration;
-    if (typeof rate === "number" && Number.isFinite(rate)) sampleRate = rate;
-  } catch {
-    // Нечитаемый файл дойдёт до ffmpeg и там выдаст внятную ошибку.
-  }
+  // null у нечитаемого файла: он дойдёт до ffmpeg и там выдаст внятную ошибку.
+  const probe = await probeSource(path);
+  const durationSec = probe?.durationSec ?? null;
 
   let header: MpegHeader | null = null;
   try {
@@ -298,14 +294,16 @@ export async function analyzeQuality(path: string): Promise<QualityReport> {
 
   let cutoffHz: number | null = null;
   try {
-    cutoffHz = await measureCutoffHz(path, durationSec ?? 0, sampleRate);
+    cutoffHz = await measureCutoffHz(path, durationSec ?? 0, probe?.sampleRate ?? 0);
   } catch {
     // Останется null, pickOpusBitrate отдаст 160k.
   }
 
   const { bitrate, reason } = pickOpusBitrate(cutoffHz);
+  // Счётчик из Xing точнее: у VBR ffprobe может назвать битрейт первого фрейма.
+  const bitrateKbps = header?.bitrateKbps ?? probe?.bitrateKbps ?? null;
   return {
-    bitrateKbps: header?.bitrateKbps ?? null,
+    bitrateKbps,
     vbr: header?.vbr ?? null,
     vbrMethod: header?.vbrMethod ?? null,
     encoder: header?.encoder ?? null,
@@ -313,5 +311,6 @@ export async function analyzeQuality(path: string): Promise<QualityReport> {
     cutoffHz,
     opusBitrate: bitrate,
     reason,
+    keep: probe && pickKeep({ ...probe, bitrateKbps }, bitrate),
   };
 }

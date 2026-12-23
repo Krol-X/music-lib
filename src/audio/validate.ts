@@ -104,7 +104,7 @@ export interface ConversionCheck {
 }
 
 /**
- * Сверяет заявленную длительность входа с реально декодируемой.
+ * Сверяет заявленную длительность входа с тем, что из него реально вышло.
  *
  * Это ловит главный случай обрезки: ffprobe длительность обрезанного MP3 берёт
  * из счётчика фреймов в Xing-заголовке и уверенно сообщает все 20 секунд,
@@ -116,8 +116,17 @@ export async function checkConversion(
   outputPath: string,
   input: InputCheck,
 ): Promise<ConversionCheck> {
-  const outputDurationSec = await probeDurationSec(outputPath);
+  return checkDecoded(input, await probeDurationSec(outputPath));
+}
 
+/**
+ * Та же сверка, когда результата на диске нет: исходник сохраняется как есть, и
+ * его длительность известна из пробного декодирования.
+ */
+export function checkDecoded(
+  input: InputCheck,
+  outputDurationSec: number | null,
+): ConversionCheck {
   if (input.durationSec === null) {
     throw new InvalidAudioError("исходник не декодируется как аудио");
   }

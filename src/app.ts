@@ -26,11 +26,14 @@ import { Elysia, status, t } from "elysia";
 import type { Knex } from "knex";
 import { errorResponse } from "./http";
 import { analyzeQuality } from "./audio/quality";
+import { audioMime } from "./audio/keep";
 import { parseRange } from "./audio/range";
 import {
   InvalidAudioError,
   checkConversion,
+  checkDecoded,
   inspectInput,
+  type ConversionCheck,
 } from "./audio/validate";
 import { readTags, toColumns, type TrackTags } from "./audio/tags";
 import { extractCover, coverMime } from "./audio/cover";
@@ -106,7 +109,44 @@ async function convertToOpus(
   // ffmpeg открывает stdout на append, поэтому старый .part надо убрать,
   // иначе повторная конвертация допишет в конец.
   await rm(outputPath, { force: true });
+  try {
+    const { warnings } = await runFfmpeg(
+      sourcePath,
+      [
+        "-map_metadata", "0",
+        "-c:a", "libopus",
+        "-b:a", bitrate,
+        "-vbr", "on",
+        "-compression_level", "10",
+        "-f", "opus",
+        "pipe:1",
+      ],
+      Bun.file(outputPath),
+      progress,
+    );
+    return warnings;
+  } catch (err) {
+    await rm(outputPath, { force: true });
+    throw err;
+  }
+}
 
+/** Последняя позиция из файла прогресса ffmpeg, в секундах. */
+function lastProgressSec(text: string): number | null {
+  const last = text.match(/out_time_us=\d+/g)?.pop();
+  return last ? Number(last.split("=")[1]) / 1e6 : null;
+}
+
+/**
+ * Запускает ffmpeg над исходником и рапортует прогресс в push-канал.
+ * decodedSec — сколько звука ffmpeg на самом деле обработал.
+ */
+async function runFfmpeg(
+  sourcePath: string,
+  outputArgs: string[],
+  stdout: Bun.BunFile | "ignore",
+  progress: { name: string; durationSec: number | null },
+): Promise<{ warnings: string[]; decodedSec: number | null }> {
   // Прогресс наружу: ffmpeg пишет key=value в отдельный файл, сервер
   // опрашивает его таймером и рапортует имя+N% в push-канал. Конвертация —
   // длинная фаза заливки, у виджета иначе только «converting…» без цифры.
@@ -116,17 +156,11 @@ async function convertToOpus(
       "ffmpeg",
       "-hide_banner",
       "-loglevel", "error",
-      "-i", sourcePath,
-      "-map_metadata", "0",
-      "-c:a", "libopus",
-      "-b:a", bitrate,
-      "-vbr", "on",
-      "-compression_level", "10",
-      "-f", "opus",
       "-progress", progressPath,
-      "pipe:1",
+      "-i", sourcePath,
+      ...outputArgs,
     ],
-    { stdout: Bun.file(outputPath), stderr: "pipe" },
+    { stdout, stderr: "pipe" },
   );
 
   const duration = progress.durationSec ?? 0;
@@ -134,12 +168,9 @@ async function convertToOpus(
   const report = setInterval(() => {
     if (duration <= 0) return;
     try {
-      const text = readFileSync(progressPath, "utf8");
-      const matches = text.matchAll(/out_time_us=(\d+)/g);
-      let last: RegExpExecArray | null = null;
-      for (const m of matches) last = m as RegExpExecArray;
-      if (!last) return;
-      const pct = Math.min(99, Math.round((Number(last[1]) / 1e6 / duration) * 100));
+      const sec = lastProgressSec(readFileSync(progressPath, "utf8"));
+      if (sec === null) return;
+      const pct = Math.min(99, Math.round((sec / duration) * 100));
       if (pct !== lastPct) {
         lastPct = pct;
         broadcastConvert({ name: progress.name, pct });
@@ -150,22 +181,24 @@ async function convertToOpus(
   }, 400);
 
   let err = "";
+  let decodedSec: number | null = null;
   try {
     err = await new Response(proc.stderr).text();
     await proc.exited;
+    decodedSec = lastProgressSec(await Bun.file(progressPath).text().catch(() => ""));
   } finally {
     clearInterval(report);
     await rm(progressPath, { force: true });
   }
 
   if (proc.exitCode !== 0) {
-    await rm(outputPath, { force: true });
     throw new Error(`ffmpeg exited with ${proc.exitCode}: ${err.trim()}`);
   }
 
   broadcastConvert({ name: progress.name, pct: 100 });
 
-  return err.trim().length === 0 ? [] : err.trim().split("\n").map((l) => `ffmpeg: ${l}`);
+  const text = err.trim();
+  return { warnings: text ? text.split("\n").map((l) => `ffmpeg: ${l}`) : [], decodedSec };
 }
 
 /**
@@ -193,7 +226,7 @@ async function serveAudio(db: Knex, id: string, request: Request, withBody: bool
   }
 
   const headers: Record<string, string> = {
-    "Content-Type": "audio/ogg",
+    "Content-Type": audioMime(track.opus_path as string),
     "Accept-Ranges": "bytes",
     // Не immutable: при смене политики битрейтов тот же id получит другое
     // содержимое, и кэш с иммунитетом отдал бы игроку старый файл.
@@ -402,24 +435,35 @@ async function runUploadPipeline(db: Knex, file: File): Promise<UploadResult> {
     // вообще имеет смысл. analyzeQuality не бросает исключений — при неудаче
     // просто вернётся 160k.
     const quality = await analyzeQuality(uploadPath);
-    const ffmpegWarnings = await convertToOpus(uploadPath, partPath, quality.opusBitrate, {
-      // Ключ для push-сообщений: до вставки в БД у трека есть только имя.
-      name: file.name,
-      durationSec: input.durationSec,
-    });
+    const { keep } = quality;
+    // null в opus_bitrate означает, что исходник сохранён без перекодирования.
+    const opusBitrate = keep ? null : quality.opusBitrate;
+    const reason = keep ? keep.reason : quality.reason;
+    // Ключ для push-сообщений: до вставки в БД у трека есть только имя.
+    const progress = { name: file.name, durationSec: input.durationSec };
 
-    // Сверяем, во что конвертация превратилась. Обрезанный MP3 даёт код 0 и
+    // Сверяем, сколько звука в файле на самом деле. Обрезанный MP3 даёт код 0 и
     // валидный Opus, поэтому единственный способ это заметить — сравнить
-    // длительности.
-    const conversion = await checkConversion(uploadPath, partPath, input);
+    // длительности. Если исходник остаётся как есть, сверять его не с чем,
+    // поэтому он один раз декодируется вхолостую.
+    let ffmpegWarnings: string[];
+    let conversion: ConversionCheck;
+    if (keep) {
+      const args = ["-map", "0:a:0", "-f", "null", "-"];
+      const { warnings, decodedSec } = await runFfmpeg(uploadPath, args, "ignore", progress);
+      ffmpegWarnings = warnings;
+      conversion = checkDecoded(input, decodedSec);
+    } else {
+      ffmpegWarnings = await convertToOpus(uploadPath, partPath, quality.opusBitrate, progress);
+      conversion = await checkConversion(uploadPath, partPath, input);
+    }
 
-    // Всё проверено — только теперь трогаем постоянное хранилище.
-    // Оригинал не храним: слушаем всегда Opus, а параметры источника
-    // (битрейт/обрез/длительность) analyzeQuality уже насчитал. Экономим
-    // место — файлы на диске после этого не хранятся в двух экземплярах.
-    const opus = `${audioDir()}/${id}.opus`;
-    await rename(partPath, opus);
-    // uploadPath за собой убирает finally, как и при любом отказе.
+    // Всё проверено — только теперь трогаем постоянное хранилище. Файл всегда
+    // один: либо Opus, либо сам исходник. Параметры источника
+    // (битрейт/обрез/длительность) analyzeQuality уже насчитал.
+    const audioPath = `${audioDir()}/${id}.${keep ? keep.ext : "opus"}`;
+    await rename(keep ? uploadPath : partPath, audioPath);
+    // Оставшиеся черновики убирает finally, как и при любом отказе.
 
     // Обложка не обязательна: её битость или отсутствие — не повод отказывать
     // треку, звук уже проверен и лежит на месте.
@@ -438,7 +482,8 @@ async function runUploadPipeline(db: Knex, file: File): Promise<UploadResult> {
         filename: file.name,
         ext,
         size_bytes: sizeBytes,
-        opus_path: opus,
+        // Имя колонки историческое: здесь может лежать и сохранённый исходник.
+        opus_path: audioPath,
         cover_path: coverPath,
         bitrate_kbps: quality.bitrateKbps,
         vbr: quality.vbr,
@@ -446,7 +491,7 @@ async function runUploadPipeline(db: Knex, file: File): Promise<UploadResult> {
         encoder: quality.encoder,
         duration_sec: quality.durationSec === null ? null : Math.round(quality.durationSec),
         cutoff_hz: quality.cutoffHz,
-        opus_bitrate: quality.opusBitrate,
+        opus_bitrate: opusBitrate,
         // Теги раскладываются в ту же вставку, а не отдельным запросом:
         // трек без тегов — это тот же трек, просто с пустыми полями.
         ...toColumns(tags),
@@ -472,8 +517,8 @@ async function runUploadPipeline(db: Knex, file: File): Promise<UploadResult> {
         encoder: quality.encoder,
         durationSec: quality.durationSec,
         cutoffHz: quality.cutoffHz,
-        opusBitrate: quality.opusBitrate,
-        reason: quality.reason,
+        opusBitrate,
+        reason,
       },
       tags,
       metaSource,
@@ -489,8 +534,8 @@ async function runUploadPipeline(db: Knex, file: File): Promise<UploadResult> {
       ],
     };
   } finally {
-    // Успех: rename уже унёс .part, а uploadPath (бывший оригинал) больше не
-    // нужен. После отказа здесь остаются оба черновика — убираем.
+    // Успех: rename уже унёс нужный файл, второй черновик больше не нужен.
+    // После отказа здесь остаются оба — убираем.
     await rm(uploadPath, { force: true });
     await rm(partPath, { force: true });
   }
