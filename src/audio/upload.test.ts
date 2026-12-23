@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Knex } from "knex";
@@ -101,9 +101,9 @@ describe("POST /audio/upload", () => {
     expect(row.artist).toBe("Test Band");
     expect(row.album).toBe("Test Album");
 
-    // Проверяем, что итоговый opus-файл существует на диске
-    const opusFile = Bun.file(row.opus_path as string);
-    expect(await opusFile.exists()).toBe(true);
+    // Проверяем, что итоговый файл существует на диске
+    const audioFile = Bun.file(row.opus_path as string);
+    expect(await audioFile.exists()).toBe(true);
   });
 
   test("дедупликация: повторная загрузка того же файла не перекодирует его", async () => {
@@ -169,6 +169,105 @@ describe("POST /audio/upload", () => {
     expect(res.status).toBe(400);
     const body = (await res.json()) as Record<string, unknown>;
     expect(typeof body.error).toBe("string");
+  });
+});
+
+describe("загрузка без лишнего перекодирования", () => {
+  /**
+   * Розовый шум со срезом на 15 кГц: под такой исходник подбирается Opus 128k,
+   * и порог «оставить как есть» равен 192 кбит/с.
+   */
+  async function encode(name: string, args: string[]): Promise<string> {
+    const path = join(dir, name);
+    const proc = Bun.spawn(
+      [
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+        "-f", "lavfi", "-i", "anoisesrc=color=pink:duration=8:sample_rate=48000:amplitude=0.4:seed=1",
+        "-af", "firequalizer=gain='if(lt(f,15000),0,-120)'", "-ac", "2",
+        ...args, path,
+      ],
+      { stdout: "ignore", stderr: "pipe" },
+    );
+    const err = await new Response(proc.stderr).text();
+    if ((await proc.exited) !== 0) throw new Error(`ffmpeg failed: ${err}`);
+    return path;
+  }
+
+  async function upload(bytes: ArrayBuffer, name: string) {
+    const formData = new FormData();
+    formData.append("file", new File([bytes], name, { type: "audio/mpeg" }));
+    const res = await app.handle(
+      new Request("http://localhost/audio/upload", { method: "POST", body: formData }),
+    );
+    const body = (await res.json()) as {
+      id: string;
+      error?: string;
+      quality: { opusBitrate: string | null; durationSec: number; cutoffHz: number | null };
+    };
+    return { status: res.status, body };
+  }
+
+  const kept: [name: string, args: string[], ext: string, mime: string][] = [
+    ["low.mp3", ["-c:a", "libmp3lame", "-b:a", "128k"], "mp3", "audio/mpeg"],
+    ["low.m4a", ["-c:a", "aac", "-b:a", "128k"], "m4a", "audio/mp4"],
+    ["ready.opus", ["-c:a", "libopus", "-b:a", "160k"], "opus", "audio/ogg"],
+  ];
+  for (const [name, args, ext, mime] of kept) {
+    test(`${name} сохраняется байт в байт`, async () => {
+      const bytes = await Bun.file(await encode(name, args)).arrayBuffer();
+      const { status, body } = await upload(bytes, name);
+      expect(status).toBe(200);
+      expect(body.quality.opusBitrate).toBeNull();
+      expect(body.quality.durationSec).toBeCloseTo(8, 0);
+      expect(body.quality.cutoffHz).not.toBeNull();
+
+      const row = await db("tracks").where("id", body.id).first();
+      expect(row.opus_path).toEndWith(`/${body.id}.${ext}`);
+      expect(row.opus_bitrate).toBeNull();
+      expect(row.duration_sec).toBe(8);
+
+      const res = await app.handle(new Request(`http://localhost/audio/${body.id}`));
+      expect(res.headers.get("Content-Type")).toBe(mime);
+      expect(Buffer.from(await res.arrayBuffer()).equals(Buffer.from(bytes))).toBe(true);
+    });
+  }
+
+  const converted: [name: string, args: string[]][] = [
+    ["high.mp3", ["-c:a", "libmp3lame", "-b:a", "320k"]],
+    ["high.m4a", ["-c:a", "aac", "-b:a", "320k"]],
+    ["lossless.flac", ["-c:a", "flac"]],
+  ];
+  for (const [name, args] of converted) {
+    test(`${name} конвертируется в Opus`, async () => {
+      const bytes = await Bun.file(await encode(name, args)).arrayBuffer();
+      const { status, body } = await upload(bytes, name);
+      expect(status).toBe(200);
+      expect(body.quality.opusBitrate).toBe("128k");
+
+      const row = await db("tracks").where("id", body.id).first();
+      expect(row.opus_path).toEndWith(".opus");
+      expect(Bun.file(row.opus_path).size).toBeLessThan(bytes.byteLength);
+    });
+  }
+
+  test("расширение берётся из содержимого, а не из имени", async () => {
+    const path = await encode("named.mp3", ["-c:a", "libmp3lame", "-b:a", "96k"]);
+    const { body } = await upload(await Bun.file(path).arrayBuffer(), "song.wav");
+    const row = await db("tracks").where("id", body.id).first();
+    expect(row.opus_path).toEndWith(".mp3");
+  });
+
+  test("обрезанный файл не проходит и без конвертации", async () => {
+    // Половина MP3: заголовок обещает 8 секунд, декодируется около четырёх.
+    const path = await encode("half.mp3", ["-c:a", "libmp3lame", "-b:a", "112k"]);
+    const full = await Bun.file(path).arrayBuffer();
+    const before = await readdir(join(dir, "audio"));
+
+    const { status, body } = await upload(full.slice(0, full.byteLength / 2), "half.mp3");
+    expect(status).toBe(400);
+    expect(body.error).toContain("обрезан");
+    expect(await readdir(join(dir, "audio"))).toEqual(before);
+    expect(await readdir(join(dir, "tmp"))).toEqual([]);
   });
 });
 

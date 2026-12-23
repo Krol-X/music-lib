@@ -600,7 +600,7 @@ class RootInterface extends Interface {
   get CanQuit() { return false; }
   get HasTrackList() { return false; }
   get SupportedUriSchemes() { return ["http"]; }
-  get SupportedMimeTypes() { return ["audio/ogg"]; }
+  get SupportedMimeTypes() { return ["audio/ogg", "audio/mpeg", "audio/mp4"]; }
 
   Raise() { /* окна нет */ }
   Quit() { /* жизненным циклом рулит systemd */ }
